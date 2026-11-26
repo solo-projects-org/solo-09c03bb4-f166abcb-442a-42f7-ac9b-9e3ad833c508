@@ -208,6 +208,65 @@ def main() -> int:
           [(1, 4), (2, 3), (3, 3)],
           str([(i["meter_no"], i["version"]) for i in pending["items"]]))
 
+    print("\n=== 11. 建模前核查（只读）：留出样段是否仍被取数配方取用 ===")
+    # 此时米2 v3 的采用明细里有两段（S2A 4.0 与 S2B 8.0）。
+    # 用 S2A 当留出样段：引用米2 v3 -> 命中；引用米3 v1（只采用 S3）-> 通过。
+    _, hit_body = call(base, "POST", "/checks/held-out-usage", {
+        "held_out_seg_nos": ["S2A"],
+        "features": ["grade_avg"],
+        "recipe": [{"id": "grade_avg", "terms": [
+            {"meter_no": 2, "version": 3, "weight": 1}]}],
+    })
+    check("核查：米2 v3 仍采用留出样段 S2A -> hit",
+          hit_body["status"] == "hit"
+          and hit_body["results"][0]["hits"][0]["seg_no"] == "S2A",
+          str(hit_body.get("status")))
+    show("核查命中（含样段号/米段号/版号/净系数）", hit_body)
+
+    _, no_hit = call(base, "POST", "/checks/held-out-usage", {
+        "held_out_seg_nos": ["S2A"],
+        "features": ["other"],
+        "recipe": [{"id": "other", "terms": [
+            {"meter_no": 3, "version": 1, "weight": 1}]}],
+    })
+    check("核查：米3 v1 未采用 S2A -> passed",
+          no_hit["status"] == "passed", str(no_hit.get("status")))
+
+    _, cancel_body = call(base, "POST", "/checks/held-out-usage", {
+        "held_out_seg_nos": ["S2A"],
+        "features": ["cancelled"],
+        "recipe": [{"id": "cancelled", "terms": [
+            {"meter_no": 2, "version": 3, "weight": "1/2"},
+            {"meter_no": 2, "version": 3, "weight": "-1/2"}]}],
+    })
+    check("核查：+1/2 与 -1/2 抵消，净系数为零 -> passed（不算取用）",
+          cancel_body["status"] == "passed"
+          and cancel_body["summary"]["referenced_version_count"] == 0,
+          str(cancel_body))
+
+    _, old_hit = call(base, "POST", "/checks/held-out-usage", {
+        "held_out_seg_nos": ["S1"],
+        "features": ["old_grade"],
+        "recipe": [{"id": "old_grade", "terms": [
+            {"meter_no": 1, "version": 1, "weight": 1}]}],
+    })
+    check("核查旧版：米1 v1 采用过 S1（现行 v4 已缺测），按旧版精确命中",
+          old_hit["status"] == "hit"
+          and old_hit["results"][0]["hits"][0]["version"] == 1,
+          str(old_hit))
+
+    _, pending_body = call(base, "POST", "/checks/held-out-usage", {
+        "held_out_seg_nos": ["S1"],
+        "features": ["missing_ver"],
+        "recipe": [{"id": "missing_ver", "terms": [
+            {"meter_no": 1, "version": 99, "weight": 1}]}],
+    })
+    check("核查待核：引用不存在的 v99 -> pending_review（不拿现行版顶替）",
+          pending_body["status"] == "pending_review"
+          and pending_body["results"][0]["pending_review"][0]["reason"]
+          == "version_not_found",
+          str(pending_body))
+
     print(f"\n========== 结果：{PASS} 通过，{FAIL} 失败 ==========")
     return 1 if FAIL else 0
 

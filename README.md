@@ -4,7 +4,7 @@
 FastAPI + SQLite，整米建档，厘米级深度计算，内容变化才换版，旧版确认不能清掉新版。
 
 - 交互式文档：<http://127.0.0.1:8000/docs>
-- 一键试跑脚本：[`demo/demo.py`](demo/demo.py)（纯标准库，33 项断言）
+- 一键试跑脚本：[`demo/demo.py`](demo/demo.py)（纯标准库，38 项断言）
 - 可逐条点击的请求集：[`api-requests.http`](api-requests.http)
 
 ---
@@ -28,7 +28,8 @@ FastAPI + SQLite，整米建档，厘米级深度计算，内容变化才换版�
 | 迟到的旧版确认不能清新版 | `POST /supply/meters/{n}/confirm {"version": v}` 仅当 `v == pending_version` 才清除；旧版返回 **409 `stale_version`** 且状态不变；重复确认同版幂等 |
 | 化验变动与供数状态一同生效 | 化验写入、留痕、全米重算、换版、待处理状态在**同一个 `BEGIN IMMEDIATE` 事务**，任何异常整体回滚（有注入故障的回滚测试） |
 | Docker Compose 启动 | [`Dockerfile`](Dockerfile) + [`docker-compose.yml`](docker-compose.yml)，SQLite 落命名卷，带 healthcheck |
-| 附复测/撤销/旧版确认请求 | [`api-requests.http`](api-requests.http) 按顺序编号；[`demo/demo.py`](demo/demo.py) 自动试跑并断言 |
+| 建模前核查留出样段是否仍被取用 | `POST /checks/held-out-usage`（只读）：留出样段号 + 待查特征 + 取数配方，精确分数系数按 `(米段号, 版号)` 合并；净系数为零不算取用；旧版精确查、不回落现行版；命中 / 待核 / 通过三类结论 |
+| 附复测/撤销/旧版确认/核查请求 | [`api-requests.http`](api-requests.http) 按顺序编号；[`demo/demo.py`](demo/demo.py) 自动试跑并断言 |
 
 ### 米段编号约定
 
@@ -127,6 +128,7 @@ curl -s $B/supply/pending | python3 -m json.tool
 | `GET /supply/meters/{n}` | 单米最新内容（无版本时返回隐式 v0 全缺测基线） |
 | `GET /supply/meters/{n}/versions` | 单米全部历史版本 |
 | `POST /supply/meters/{n}/confirm` | 确认某版；JSON body `{"version": n}` 或 `?version=n`；另有 `POST /supply/confirm` |
+| `POST /checks/held-out-usage` | **只读核查**：留出样段是否仍被取数配方取用 |
 | `POST /admin/reset` | 演示清库（需 `ALLOW_RESET=1`） |
 
 ### 供数内容示例
@@ -169,7 +171,6 @@ curl -s $B/supply/pending | python3 -m json.tool
 ---
 
 ## 五、关键语义说明
-
 1. **逐深度判定**：取米边界和所有化验端点做切分，相邻端点之间覆盖集合不变；
    每段按“最高优先级的并列记录数”决定唯一采用 / 冲突 / 缺测，最后把同性质的
    相邻片段合并成区间输出。
@@ -190,18 +191,113 @@ curl -s $B/supply/pending | python3 -m json.tool
 
 ---
 
-## 六、交付前自测结果
+## 六、留出样段取用核查（`POST /checks/held-out-usage`，只读）
+
+建模员开训前要确认：待用的取数配方有没有把**留作验证的样段**又算进去。
+
+### 请求
+
+```json
+{
+  "held_out_seg_nos": ["A", "B"],
+  "features": ["grade_avg"],
+  "recipe": [
+    {"id": "base", "terms": [
+      {"meter_no": 1, "version": 1, "weight": "1/2"},
+      {"meter_no": 1, "version": 2, "weight": "1/2"}
+    ]},
+    {"id": "grade_avg", "terms": [{"ref": "base", "weight": 2}]}
+  ]
+}
+```
+
+- `recipe` 是一组**定义**；每个定义由若干**项**组成，每项二选一：
+  - 直接项：`{"meter_no": n, "version": v, "weight": w}`；
+  - 引用项：`{"ref": "另一个定义 id", "weight": w}`（复用中间项）。
+- `features` 必须是 `recipe` 里的定义 id（可以直接查中间项本身）。
+- `weight` 用**精确分数**：整数、`"1/3"` 这类分数串、`"0.25"` 十进制串，
+  或 JSON 浮点（按最短十进制表示解析，`0.1` 就是 `1/10`）。
+
+### 判定规则
+
+| 情况 | 结果 |
+| --- | --- |
+| 某特征的净系数非零，且对应版**已出数**的 `adopted` 里有留出样段 | `hit`：列出 `seg_no / meter_no / version / coefficient` |
+| 净系数**恰好为零**（+1/2 与 −1/2 抵消，含经中间项多路合并） | 不算取用，记入 `excluded_zero_net` |
+| 仍取用的 (米段号, 版号) 在库里**找不到**、是隐式 v0、或该版 `abnormal` 未出数 | `pending_review`（待核），**不会**拿现行版顶替 |
+| 既无命中、也无待核 | `passed` |
+
+- 每个特征按 `(米段号, 版号)` **精确合并**系数；同一版被多条路径引用时系数相加。
+- 只查配方里**净系数非零**的版本；查的是该版**自己的** `adopted` 明细。
+- 命中与待核可以同时存在：整体 `status=hit`，但 `pending_review` 照列，不因命中而丢待核。
+- 同一请求的所有读操作在**同一个只读事务 / 同一已提交快照**里完成（WAL + `BEGIN`），
+  核查过程中并发写入的新版本不会被半途看见；接口本身不写任何表。
+- 复杂度与“定义数 × 叶子版本数”成正比：每个中间项只算一次系数表，
+  复用中间项时整表搬运，**不按引用路径逐条展开**（测试里 40 层双引用、2^40 条路径
+  仍即时返回）。
+- 配方校验（422）：重复定义 `recipe_duplicate_definition`、未知引用
+  `recipe_unknown_ref`、循环引用 `recipe_cycle`（附 `cycle` 路径）、
+  待查特征未定义 `recipe_feature_not_defined`、合并量/系数过大
+  `recipe_too_complex` / `recipe_coefficient_too_large`。
+  校验覆盖整份配方（包括本次 `features` 未用到的定义）：重复定义、
+  未知引用与循环引用在全图上检查；合并量上限只对本次实际用到的子图计算。
+
+### 响应示例（旧版命中）
+
+```json
+{
+  "read_only": true,
+  "status": "hit",
+  "results": [{
+    "feature": "grade_avg",
+    "status": "hit",
+    "checked_version_count": 1,
+    "hits": [
+      {"seg_no": "A", "meter_no": 1, "version": 1, "coefficient": "1"}
+    ],
+    "pending_review": [],
+    "excluded_zero_net": []
+  }],
+  "summary": {"features_checked": 1, "referenced_version_count": 1,
+              "hit_count": 1, "pending_count": 0,
+              "hit_features": 1, "pending_features": 0, "passed_features": 0},
+  "message": "发现 1 处留出样段仍被取用，这些特征不能用于建模验证。"
+}
+```
+
+---
+
+## 七、交付前自测结果
 
 执行环境：Linux + Python 3.11.2（沙箱内通过 get-pip + venv 安装
 fastapi 0.165.0 / uvicorn 0.54.0 / pytest 9.2.0 / httpx 0.28.1）。
 
-- `pytest -q`：**21 passed**。覆盖跨米加权、同样段多段计入区间、
+- `pytest -q`：**44 passed**。原有 21 项覆盖跨米加权、同样段多段计入区间、
   复测优先、双复测冲突、原测重叠冲突、缺测合并、同品位换采用样段必换版、
   完整复测/撤销/旧版确认流程、更正换版、低优先级不换版、中文 kind、
   输入校验、越界米段、**注入供数写失败后化验与版本整体回滚**、重置开关、
   PATCH/query 版号别名。
+- 新增 23 项核查测试（`tests/test_held_out_check.py`）覆盖：
+  * 抵消：`1/3+1/3-2/3`、`0.1+0.2-0.3`、`0.25-0.25`、`1-1`、`1e-3-0.001`
+    都判为净系数 0、不算取用；非零残差（`2/3+1/3-1/2 = 1/2`）报出净系数；
+  * 中间项复用：两特征共享同一中间项，系数按各自权重相乘后合并；
+    数百项同版引用精确汇总为整系数；40 层、每层双引用（2^40 条路径）
+    在 5 秒内返回且系数正确，证明没有逐条展开引用路径；
+  * 旧版精确命中：米1 v1 采用 S1、v2 采用 S1R，查 v1 命中 S1，
+    查 v2 通过，同配方引用两版时两处都报，**不拿现行版顶替**；
+  * 待核：不存在的版号 `version_not_found`、隐式 v0 `implicit_baseline`、
+    `abnormal` 未出数 `no_output`；冲突候选不算采用；
+  * 命中与待核同时存在时整体 `hit` 且待核照列；
+  * 只读：核查前后化验/留痕/版本/状态表行数与内容不变；服务层 trace
+    证明只发一个 `BEGIN`、无 `COMMIT`/写语句，且并发提交的归档更新
+    在核查快照里不可见；
+  * 配方校验：循环引用（附 `cycle` 路径）、未知引用、重复定义、
+    特征未定义、非法/布尔/NaN 权重、直接项与 ref 互斥；
+  * 未建档返回 409 `archive_required`。
 - `python3 demo/demo.py` 对真实 uvicorn 进程（临时 SQLite）：
-  **33 项断言全部通过**，完整输出见 [`demo/DEMO_OUTPUT.txt`](demo/DEMO_OUTPUT.txt)。
+  **38 项断言全部通过**（原 33 项 + 5 项核查：现行版命中、未采用通过、
+  抵消通过、旧版精确命中、不存在版号待核），完整输出见
+  [`demo/DEMO_OUTPUT.txt`](demo/DEMO_OUTPUT.txt)。
 - **重启持久化实测**：写入后杀掉 uvicorn、用同一 DB 文件重启，
   `GET /supply/pending` 仍返回 `[(1,v4,abnormal),(2,v3,ok),(3,v3,abnormal)]`，
   此时用 v1 确认米1 仍返回 `409 stale_version`。
@@ -222,3 +318,11 @@ fastapi 0.165.0 / uvicorn 0.54.0 / pytest 9.2.0 / httpx 0.28.1）。
    以保证哈希稳定；如业务要求其他精度可在 `domain.round_grade` 调整。
 5. 没有做“批量导入化验”接口；批量场景可在一个事务里循环同一 service 逻辑，
    当前每个请求独立事务。
+6. **核查接口的取数口径**按本题实现为“版内容里的采用明细”：一个版本若
+   `status=ok`，用 `adopted[].seg_no` 与留出样段比对；`abnormal` 版本不出数，
+   一律列为待核（不根据 conflict 候选推断取用）。若实际取数会用到区间/品位
+   的更多细节（例如只取某段区间），需要把配方项扩展为带区间的引用。
+7. 核查的待核判定基于**核查当刻的库状态**：若某个被引用的版本随后补录成功，
+   需要重新核查；接口不会把“待核”结果持久化。载荷上限（定义 5000、
+   总项 50000、合并量 200 万、系数 8192 位）是可调常量，见
+   `app/recipe.py` / `app/schemas.py`。

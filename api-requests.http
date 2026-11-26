@@ -246,3 +246,107 @@ Content-Type: application/json
 
 ### X4) 查询：version=2、grade=5.0、adopted[0].seg_no=B
 GET {{baseUrl}}/supply/meters/1
+
+### ============================================================================
+### 建模前核查（只读）：留出样段是否仍被取数配方取用
+###
+### 承接上面的 X1~X4（此时米1：v1 采用 A，v2 采用 B）：
+###   · X5 引用旧版 v1 -> 命中 A（不拿现行 v2 顶替）
+###   · X6 引用现行 v2 -> 未取用 A，通过
+###   · X7 同一版 +1/2 与 -1/2 抵消 -> 净系数为零，不算取用
+###   · X8 引用不存在的版 -> 待核（pending_review），而不是通过
+### 核查接口不写库：不会新增化验、版本或改动待处理状态。
+### ============================================================================
+
+### X5) 旧版命中：配方取 v1（当时的采用样段是 A），留出样段就是 A
+POST {{baseUrl}}/checks/held-out-usage
+Content-Type: application/json
+
+{
+  "held_out_seg_nos": ["A"],
+  "features": ["grade_avg"],
+  "recipe": [
+    {
+      "id": "grade_avg",
+      "terms": [
+        {"meter_no": 1, "version": 1, "weight": 1}
+      ]
+    }
+  ]
+}
+
+### X6) 引用现行 v2（采用 B）：留出样段 A 已不被取用 -> status=passed
+POST {{baseUrl}}/checks/held-out-usage
+Content-Type: application/json
+
+{
+  "held_out_seg_nos": ["A"],
+  "features": ["grade_avg"],
+  "recipe": [
+    {
+      "id": "grade_avg",
+      "terms": [
+        {"meter_no": 1, "version": 2, "weight": 1}
+      ]
+    }
+  ]
+}
+
+### X7) 抵消：+1/2 与 -1/2 精确相加为 0 -> 不算取用，passed
+###     （excluded_zero_net 会列出被排除的 (meter_no, version)）
+POST {{baseUrl}}/checks/held-out-usage
+Content-Type: application/json
+
+{
+  "held_out_seg_nos": ["A"],
+  "features": ["cancelled_avg"],
+  "recipe": [
+    {
+      "id": "cancelled_avg",
+      "terms": [
+        {"meter_no": 1, "version": 1, "weight": "1/2"},
+        {"meter_no": 1, "version": 1, "weight": -0.5}
+      ]
+    }
+  ]
+}
+
+### X8) 旧版命中 + 待核同时出现：v1 命中 A，v99 不存在 -> 待核
+###     status 仍为 hit（如实保留查实的命中），pending_review 另有 1 条
+POST {{baseUrl}}/checks/held-out-usage
+Content-Type: application/json
+
+{
+  "held_out_seg_nos": ["A"],
+  "features": ["with_bad_version"],
+  "recipe": [
+    {
+      "id": "with_bad_version",
+      "terms": [
+        {"meter_no": 1, "version": 1, "weight": 1},
+        {"meter_no": 1, "version": 99, "weight": 1}
+      ]
+    }
+  ]
+}
+
+### X9) 中间项复用：base 同时被两个特征引用，系数按权重相乘后合并
+POST {{baseUrl}}/checks/held-out-usage
+Content-Type: application/json
+
+{
+  "held_out_seg_nos": ["A", "B"],
+  "features": ["f_double", "f_half"],
+  "recipe": [
+    {
+      "id": "base",
+      "terms": [
+        {"meter_no": 1, "version": 1, "weight": "1/2"},
+        {"meter_no": 1, "version": 2, "weight": "1/2"}
+      ]
+    },
+    {"id": "f_double", "terms": [{"ref": "base", "weight": 2}]},
+    {"id": "f_half", "terms": [{"ref": "base", "weight": "1/2"}]}
+  ]
+}
+

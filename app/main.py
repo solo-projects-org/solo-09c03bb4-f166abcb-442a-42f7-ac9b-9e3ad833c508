@@ -22,6 +22,7 @@ from .schemas import (
     AssayIn,
     CancelIn,
     ConfirmIn,
+    HeldOutUsageCheckIn,
 )
 
 app = FastAPI(
@@ -69,6 +70,7 @@ def root() -> dict[str, Any]:
             "单米最新内容": "GET /supply/meters/{meter_no}",
             "单米版本历史": "GET /supply/meters/{meter_no}/versions",
             "确认某版已处理": "POST /supply/meters/{meter_no}/confirm（body 或 ?version=）",
+            "留出样段取用核查（只读）": "POST /checks/held-out-usage",
             "演示重置": "POST /admin/reset（需 ALLOW_RESET=1）",
         },
     }
@@ -215,6 +217,17 @@ def confirm_flat(payload: dict[str, Any], db: sqlite3.Connection = DB) -> dict[s
                     "message": "body 必须包含整数 meter_no 与 version"},
         )
     return service.confirm_meter(db, meter_no, ConfirmIn(version=version))
+
+
+# --------------------------------------------------------------------------- #
+# 建模前核查：留出样段是否仍被取数配方取用（只读）
+# --------------------------------------------------------------------------- #
+@app.post("/checks/held-out-usage", tags=["checks"])
+def held_out_usage_check(
+    payload: HeldOutUsageCheckIn, db: sqlite3.Connection = DB
+) -> dict[str, Any]:
+    """只读核查；不会写入化验、版本或待处理状态。"""
+    return service.check_held_out_usage(db, payload)
 
 
 # --------------------------------------------------------------------------- #

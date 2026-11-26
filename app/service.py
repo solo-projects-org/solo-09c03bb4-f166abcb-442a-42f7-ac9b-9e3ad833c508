@@ -8,7 +8,21 @@ from typing import Any
 from fastapi import HTTPException
 
 from .domain import build_meter_content, content_hash
-from .schemas import ArchiveIn, AssayCorrectionIn, AssayIn, CancelIn, ConfirmIn
+from .recipe import (
+    CoefficientMap,
+    RecipeError,
+    coefficient_text,
+    expand_feature_coefficients,
+    split_zero,
+)
+from .schemas import (
+    ArchiveIn,
+    AssayCorrectionIn,
+    AssayIn,
+    CancelIn,
+    ConfirmIn,
+    HeldOutUsageCheckIn,
+)
 
 
 # --------------------------------------------------------------------------- #
@@ -530,6 +544,223 @@ def confirm_meter(
         except sqlite3.Error:
             pass
         raise
+
+
+# --------------------------------------------------------------------------- #
+# 留出样段取用核查（只读）
+# --------------------------------------------------------------------------- #
+def _load_versions_snapshot(
+    db: sqlite3.Connection, keys: set[tuple[int, int]]
+) -> tuple[dict[tuple[int, int], str], dict[str, Any] | None]:
+    """在同一个只读事务里按 (米段号, 版号) 精确读取被引用的版内容。
+
+    显式 ``BEGIN`` 后所有 SELECT 共享同一个已提交快照；配合 WAL，
+    核查过程中其他请求写入的新版不会被本请求“半途看见”。
+    只取配方实际引用到的版，不把整孔历史版本都读进内存。
+    """
+    if db.in_transaction:
+        # 正常 API 路径不会走到这里；防御性回滚，避免 BEGIN 报“事务中开事务”。
+        db.rollback()
+    ordered = sorted(keys)
+    db.execute("BEGIN")
+    try:
+        versions: dict[tuple[int, int], str] = {}
+        # 用行值 IN 精确匹配 (meter_no, version)；分块避免 SQL 变量个数上限。
+        # 同一快照内多次 SELECT 结果一致。
+        chunk = 300
+        for i in range(0, len(ordered), chunk):
+            part = ordered[i:i + chunk]
+            values_sql = ",".join("(?,?)" for _ in part)
+            flat: list[int] = [v for pair in part for v in pair]
+            rows = db.execute(
+                f"""SELECT meter_no, version, content_json
+                      FROM supply_version
+                     WHERE (meter_no, version) IN ({values_sql})""",
+                flat,
+            ).fetchall()
+            for row in rows:
+                key = (int(row["meter_no"]), int(row["version"]))
+                versions[key] = row["content_json"]
+        archive_row = db.execute("SELECT * FROM archive WHERE id = 1").fetchone()
+        archive = dict(archive_row) if archive_row is not None else None
+        if archive is not None:
+            archive["depth_cm"] = int(archive["total_depth_m"]) * 100
+    finally:
+        db.rollback()  # 只读：不提交任何东西，只释放快照
+    return versions, archive
+
+
+def _check_one_feature(
+    feature: str,
+    coefficients: CoefficientMap,
+    versions: dict[tuple[int, int], str],
+    held_out: set[str],
+) -> dict[str, Any]:
+    non_zero, zero_keys = split_zero(coefficients)
+
+    hits: list[dict[str, Any]] = []
+    pending: list[dict[str, Any]] = []
+    checked_versions = 0
+
+    for (meter_no, version), coefficient in non_zero:
+        checked_versions += 1
+        if version == 0:
+            # v0 是“整米缺测”的隐式基线，库里没有内容也没有采用明细。
+            pending.append({
+                "meter_no": meter_no,
+                "version": version,
+                "coefficient": coefficient_text(coefficient),
+                "reason": "implicit_baseline",
+                "message": "引用的是隐式 v0 基线（无供数内容/采用明细），无法核实是否取用",
+            })
+            continue
+
+        raw = versions.get((meter_no, version))
+        if raw is None:
+            pending.append({
+                "meter_no": meter_no,
+                "version": version,
+                "coefficient": coefficient_text(coefficient),
+                "reason": "version_not_found",
+                "message": f"米段 {meter_no} 的 v{version} 在库中不存在（不会用现行版顶替）",
+            })
+            continue
+
+        try:
+            content = json.loads(raw)
+        except (TypeError, json.JSONDecodeError):
+            content = None
+        if not isinstance(content, dict):
+            pending.append({
+                "meter_no": meter_no,
+                "version": version,
+                "coefficient": coefficient_text(coefficient),
+                "reason": "unreadable_version",
+                "message": f"米段 {meter_no} 的 v{version} 内容无法解析，无法核实",
+            })
+            continue
+
+        if content.get("status") != "ok" or content.get("grade") is None:
+            pending.append({
+                "meter_no": meter_no,
+                "version": version,
+                "coefficient": coefficient_text(coefficient),
+                "reason": "no_output",
+                "message": f"米段 {meter_no} 的 v{version} 未出品位（{content.get('status')}），无法核实",
+            })
+            continue
+
+        adopted = content.get("adopted")
+        if not isinstance(adopted, list):
+            adopted = []
+        for item in adopted:
+            if not isinstance(item, dict):
+                continue
+            seg_no = item.get("seg_no")
+            if isinstance(seg_no, str) and seg_no in held_out:
+                hits.append({
+                    "seg_no": seg_no,
+                    "meter_no": meter_no,
+                    "version": version,
+                    "coefficient": coefficient_text(coefficient),
+                })
+
+    hits.sort(key=lambda h: (h["meter_no"], h["version"], h["seg_no"]))
+    pending.sort(key=lambda p: (p["meter_no"], p["version"]))
+
+    if hits:
+        status = "hit"
+    elif pending:
+        status = "pending_review"
+    else:
+        status = "passed"
+
+    return {
+        "feature": feature,
+        "status": status,
+        "checked_version_count": checked_versions,
+        "hits": hits,
+        "pending_review": pending,
+        "excluded_zero_net": [
+            {"meter_no": meter_no, "version": version}
+            for meter_no, version in zero_keys
+        ],
+    }
+
+
+def check_held_out_usage(
+    db: sqlite3.Connection, data: HeldOutUsageCheckIn
+) -> dict[str, Any]:
+    """核查配方是否仍取用了留作验证的样段（只读，单一快照）。"""
+    try:
+        expanded = expand_feature_coefficients(data.recipe, data.features)
+    except RecipeError as exc:
+        raise _err(422, exc.code, exc.message, **exc.extra)
+
+    # “仍取用”只看净系数非零的 (米段号, 版号)；净系数为零直接不算取用。
+    referenced: set[tuple[int, int]] = set()
+    for feature in data.features:
+        for key, coefficient in expanded[feature].items():
+            if coefficient != 0:
+                referenced.add(key)
+
+    versions, archive = _load_versions_snapshot(db, referenced)
+    if archive is None:
+        raise _err(
+            409,
+            "archive_required",
+            "尚未建档：留出样段取用核查需要先有单孔档案",
+        )
+    held_out = set(data.held_out_seg_nos)
+
+    results = [
+        _check_one_feature(feature, expanded[feature], versions, held_out)
+        for feature in data.features
+    ]
+
+    hit_count = sum(len(r["hits"]) for r in results)
+    pending_count = sum(len(r["pending_review"]) for r in results)
+    hit_features = sum(1 for r in results if r["status"] == "hit")
+    pending_features = sum(1 for r in results if r["status"] == "pending_review")
+    passed_features = sum(1 for r in results if r["status"] == "passed")
+
+    if hit_count:
+        status = "hit"
+        if pending_count:
+            message = (
+                f"发现 {hit_count} 处留出样段仍被取用；另有 {pending_count} 个取用版本"
+                "待核（版本缺失或未出数），不能据此放行。"
+            )
+        else:
+            message = f"发现 {hit_count} 处留出样段仍被取用，这些特征不能用于建模验证。"
+    elif pending_count:
+        status = "pending_review"
+        message = (
+            f"没有查实的命中，但有 {pending_count} 个仍取用的版本待核"
+            "（版本缺失或未出数），需补齐后才能判定通过。"
+        )
+    else:
+        status = "passed"
+        message = "未发现留出样段被取用：无命中、无待核项，核查通过。"
+
+    return {
+        "read_only": True,
+        "held_out_seg_nos": data.held_out_seg_nos,
+        "features": data.features,
+        "archive": archive,
+        "results": results,
+        "summary": {
+            "features_checked": len(results),
+            "referenced_version_count": len(referenced),
+            "hit_count": hit_count,
+            "pending_count": pending_count,
+            "hit_features": hit_features,
+            "pending_features": pending_features,
+            "passed_features": passed_features,
+        },
+        "status": status,
+        "message": message,
+    }
 
 
 # --------------------------------------------------------------------------- #

@@ -1,4 +1,4 @@
-=== 0. 重置演示数据（http://127.0.0.1:8012）===
+=== 0. 重置演示数据（http://127.0.0.1:8000）===
   ✅ 重置成功
 
 === 1. 健康检查 + 建档：ZK-DEMO / Au / 3 米 ===
@@ -11,7 +11,7 @@
   "hole_code": "ZK-DEMO",
   "indicator_code": "Au",
   "total_depth_m": 3,
-  "created_at": "2026-11-26 14:27:29",
+  "created_at": "2026-11-26 18:42:48",
   "depth_cm": 300
 }
 
@@ -62,7 +62,7 @@
       "action": "export_grade",
       "advisory": "整米无缺测、无冲突：按本版加权品位供数；若米段已在待处理列表，请重导该米。",
       "version": 1,
-      "published_at": "2026-11-26 14:27:29"
+      "published_at": "2026-11-26 18:42:48"
     },
     {
       "meter_no": 2,
@@ -107,7 +107,7 @@
       "action": "export_grade",
       "advisory": "整米无缺测、无冲突：按本版加权品位供数；若米段已在待处理列表，请重导该米。",
       "version": 2,
-      "published_at": "2026-11-26 14:27:29"
+      "published_at": "2026-11-26 18:42:48"
     },
     {
 
@@ -189,7 +189,7 @@
   "action": "export_grade",
   "advisory": "整米无缺测、无冲突：按本版加权品位供数；若米段已在待处理列表，请重导该米。",
   "version": 3,
-  "published_at": "2026-11-26 14:27:30",
+  "published_at": "2026-11-26 18:42:48",
   "pending": true,
   "pending_version": 3,
   "confirmed_version": null
@@ -228,7 +228,7 @@
   "action": "withdraw_old_value",
   "advisory": "该米存在缺测或冲突，本次不出新品位；如已下发过旧品位，请撤下旧值。",
   "version": 4,
-  "published_at": "2026-11-26 14:27:30",
+  "published_at": "2026-11-26 18:42:48",
   "pending": true,
   "pending_version": 4,
   "confirmed_version": 2
@@ -275,7 +275,7 @@
   "action": "withdraw_old_value",
   "advisory": "该米存在缺测或冲突，本次不出新品位；如已下发过旧品位，请撤下旧值。",
   "version": 3,
-  "published_at": "2026-11-26 14:27:30",
+  "published_at": "2026-11-26 18:42:48",
   "pending": true,
   "pending_version": 3,
   "confirmed_version": null
@@ -287,4 +287,58 @@
   · 米3 v3 【撤下旧值】 missing=[] conflict=[(240, 260)]
   ✅ 最终待处理为 米1(v4异常)/米2(v3)/米3(v3异常)
 
-========== 结果：33 通过，0 失败 ==========
+=== 11. 建模前核查（只读）：留出样段是否仍被取数配方取用 ===
+  ✅ 核查：米2 v3 仍采用留出样段 S2A -> hit
+
+—— 核查命中（含样段号/米段号/版号/净系数） ——
+{
+  "read_only": true,
+  "held_out_seg_nos": [
+    "S2A"
+  ],
+  "features": [
+    "grade_avg"
+  ],
+  "archive": {
+    "id": 1,
+    "hole_code": "ZK-DEMO",
+    "indicator_code": "Au",
+    "total_depth_m": 3,
+    "created_at": "2026-11-26 18:42:48",
+    "depth_cm": 300
+  },
+  "results": [
+    {
+      "feature": "grade_avg",
+      "status": "hit",
+      "checked_version_count": 1,
+      "hits": [
+        {
+          "seg_no": "S2A",
+          "meter_no": 2,
+          "version": 3,
+          "coefficient": "1"
+        }
+      ],
+      "pending_review": [],
+      "excluded_zero_net": []
+    }
+  ],
+  "summary": {
+    "features_checked": 1,
+    "referenced_version_count": 1,
+    "hit_count": 1,
+    "pending_count": 0,
+    "hit_features": 1,
+    "pending_features": 0,
+    "passed_features": 0
+  },
+  "status": "hit",
+  "message": "发现 1 处留出样段仍被取用，这些特征不能用于建模验证。"
+}
+  ✅ 核查：米3 v1 未采用 S2A -> passed
+  ✅ 核查：+1/2 与 -1/2 抵消，净系数为零 -> passed（不算取用）
+  ✅ 核查旧版：米1 v1 采用过 S1（现行 v4 已缺测），按旧版精确命中
+  ✅ 核查待核：引用不存在的 v99 -> pending_review（不拿现行版顶替）
+
+========== 结果：38 通过，0 失败 ==========
